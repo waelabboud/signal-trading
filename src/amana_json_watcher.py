@@ -24,7 +24,7 @@ SYMBOL = "XAUUSD.m"
 BTC_SYMBOL = "BTCUSD"
 US30_SYMBOL = "U30USD.m"
 NAS100_SYMBOL = "NASUSD.m"
-DEFAULT_UNITS = 0.01
+DEFAULT_UNITS = 0.5
 MAX_UNITS_EXCLUSIVE = 1.1
 POLL_SECONDS = 0.5
 STABILITY_POLLS = 2
@@ -51,6 +51,16 @@ def number(value: Any, field: str) -> float:
     return parsed
 
 
+def price_offset(value: Any) -> float:
+    try:
+        parsed = float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        raise ValueError("dow_offset must be a numeric value greater than or equal to zero")
+    if not (parsed >= 0 and parsed < float("inf")):
+        raise ValueError("dow_offset must be a finite value greater than or equal to zero")
+    return parsed
+
+
 def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
     symbol_value = str(payload.get("symbol", "")).strip().upper()
     symbol_aliases = {
@@ -69,6 +79,7 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
     symbol = symbol_aliases.get(symbol_value)
     if symbol is None:
         raise ValueError("instrument must be XAUUSD/GOLD, BTCUSD/Bitcoin, DOW30/US30, or NAS100/US100")
+    dow_offset = price_offset(payload.get("dow_offset", 0)) if symbol == US30_SYMBOL else 0
 
     side = str(payload.get("side", "")).strip().upper()
     if side not in ("BUY", "SELL"):
@@ -90,8 +101,15 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("SL is required")
     if tp_value is None:
         raise ValueError("TP is required")
-    sl = number(sl_value, "SL")
-    tp = number(tp_value, "TP")
+    sl = number(sl_value, "SL") - dow_offset
+    tp = number(tp_value, "TP") - dow_offset
+    if pending_price is not None:
+        pending_price -= dow_offset
+    # Validate adjusted values too: a large offset must not produce invalid prices.
+    sl = number(sl, "adjusted SL")
+    tp = number(tp, "adjusted TP")
+    if pending_price is not None:
+        pending_price = number(pending_price, "adjusted entry price")
 
     units_value = first_value(payload, "lot_size", "lots", "units", "exposure_amount")
     units = number(units_value, "lot size") if units_value is not None else DEFAULT_UNITS
@@ -103,7 +121,9 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
         tp_distance = abs(pending_price - tp)
         if not sl_distance < tp_distance:
             raise ValueError(
-                "limit order rejected: entry-to-SL distance must be less than entry-to-TP1 distance"
+                f"{symbol} trade entry {pending_price:g} rejected, "
+                f"entry-to-SL distance ({sl_distance:g} pip) must be less than "
+                f"entry-to-TP1 distance ({tp_distance:g} pip)"
             )
 
     order = {
@@ -275,7 +295,9 @@ def result_data(result: Any) -> Dict[str, Any]:
     return {}
 
 
-async def submit(client: Client, payload: Dict[str, Any], attempted: set, state_path: Path) -> None:
+async def submit(
+    client: Client, payload: Dict[str, Any], attempted: set, state_path: Path,
+) -> None:
     key = signal_key(payload)
     if key in attempted:
         log.info("Ignoring already attempted signal %s", key[:12])
@@ -371,6 +393,8 @@ async def watch(path: Path, process_existing: bool) -> None:
                             payload = parse_raw_message(record)
                             if payload is None:
                                 continue
+                            if "dow_offset" in record:
+                                payload["dow_offset"] = record["dow_offset"]
                         else:
                             # Keep compatibility with existing structured signal objects.
                             payload = record

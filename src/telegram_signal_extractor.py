@@ -2,6 +2,7 @@ import asyncio
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import tempfile
@@ -13,6 +14,16 @@ from telethon import TelegramClient, events
 
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
+
+
+def nonnegative_offset(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a numeric price offset") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than or equal to zero")
+    return parsed
 
 def append_message(message: dict, destination: Path) -> None:
     """Append under a cross-process lock, then atomically replace the JSON file."""
@@ -60,6 +71,10 @@ async def main():
         "--session-name",
         help="Unique Telethon session name for this process (defaults to one derived from the group)",
     )
+    parser.add_argument(
+        "--dow-offset", type=nonnegative_offset, default=0,
+        help="subtract this amount from order prices when the watcher processes each captured message",
+    )
     args = parser.parse_args()
     if not args.group:
         parser.error("provide --group or set TG_GROUP")
@@ -81,6 +96,7 @@ async def main():
             "message_id": event.id,
             "timestamp": message_time.isoformat(timespec="microseconds").replace("+00:00", "Z"),
             "raw_text": event.raw_text or "",
+            "dow_offset": args.dow_offset,
         }
         append_message(record, message_path)
         print(f"[{record['timestamp']}] Telegram message:\n{record['raw_text']}")

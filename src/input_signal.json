@@ -1,23 +1,18 @@
 [
   {
-    "signal_id": "5c7607afb9794b51aebfff36f87ab457",
-    "chat_id": -5486715465,
-    "message_id": 4084,
-    "timestamp": "2026-12-27T08:09:14.000000Z",
-    "raw_text": "BUY LIMIT BTCUSD at 47500\n\n✨SL: 47000\n✨TP: 490"
-  },
-  {
-    "signal_id": "6a4619cae7d54eb6bbadd80d25e91a41",
-    "chat_id": -5486715465,
-    "message_id": 4085,
-    "timestamp": "2026-12-27T08:12:55.000000Z",
-    "raw_text": "BUY LIMIT BTCUSD at 47500\n\n✨SL: 47000\n✨TP: 49000"
-  },
-  {
-    "signal_id": "64d5b6d8bba64f688b206959d849a51c",
+    "signal_id": "e6c0dfdb1b804465a87d3227259628f5",
     "chat_id": -5078499522,
-    "message_id": 4089,
-    "timestamp": "2026-12-27T08:15:53.000000Z",
-    "raw_text": "BUY LIMIT BTCUSD at 47501\n\n✨SL: 47001\n✨TP: 49001"
+    "message_id": 4105,
+    "timestamp": "2026-12-27T21:38:57.000000Z",
+    "raw_text": "BUY LIMIT BTCUSD at 47509\n\n✨SL: 47001\n✨TP: 49005",
+    "dow_offset": 40.0
+  },
+  {
+    "signal_id": "6689057a09304dfcb8ca2eb13a92bdf9",
+    "chat_id": -5078499522,
+    "message_id": 4106,
+    "timestamp": "2026-12-27T21:45:39.000000Z",
+    "raw_text": "BUY LIMIT BTCUSD at 47511\n\n✨SL: 47001\n✨TP: 49005",
+    "dow_offset": 40.0
   }
 ]

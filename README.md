@@ -6,8 +6,8 @@ Instructions
 1) set the group from the url : GROUP =
 2) run this prompt python3 telegram_signal_extractor.py
 
-python3 ~/Downloads/Signal_Trading_V1/telegram_signal_extractor.py --group=-5486715465
-python3 ~/Downloads/Signal_Trading_V1/telegram_signal_extractor.py --group=-5078499522
+python3 ~/Downloads/Signal_Trading_V1/telegram_signal_extractor.py --group=-5486715465 --dow-offset=40
+python3 ~/Downloads/Signal_Trading_V1/telegram_signal_extractor.py --group=-5078499522 --dow-offset=40
 Set the group from telegram > url
 
 3) Start the watcher:
