@@ -24,7 +24,12 @@ SYMBOL = "XAUUSD.m"
 BTC_SYMBOL = "BTCUSD"
 US30_SYMBOL = "U30USD.m"
 NAS100_SYMBOL = "NASUSD.m"
-DEFAULT_UNITS = 0.01
+DEFAULT_UNITS_BY_SYMBOL = {
+    SYMBOL: 0.5,
+    BTC_SYMBOL: 0.01,
+    US30_SYMBOL: 0.01,
+    NAS100_SYMBOL: 0.01,
+}
 MAX_UNITS_EXCLUSIVE = 1.1
 POLL_SECONDS = 0.5
 STABILITY_POLLS = 2
@@ -70,15 +75,17 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
         "BTCUSD": BTC_SYMBOL,
         "BITCOIN": BTC_SYMBOL,
         "DOW30": US30_SYMBOL,
+        "DJ30": US30_SYMBOL,
         "US30": US30_SYMBOL,
         "U30USD.M": US30_SYMBOL,
         "NAS100": NAS100_SYMBOL,
         "US100": NAS100_SYMBOL,
+        "NASDAQ": NAS100_SYMBOL,
         "NASUSD.M": NAS100_SYMBOL,
     }
     symbol = symbol_aliases.get(symbol_value)
     if symbol is None:
-        raise ValueError("instrument must be XAUUSD/GOLD, BTCUSD/Bitcoin, DOW30/US30, or NAS100/US100")
+        raise ValueError("instrument must be XAUUSD/GOLD, BTCUSD/Bitcoin, DOW30/DJ30/US30, or NAS100/NASDAQ/US100")
     dow_offset = price_offset(payload.get("dow_offset", 0)) if symbol == US30_SYMBOL else 0
 
     side = str(payload.get("side", "")).strip().upper()
@@ -111,10 +118,7 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
     if pending_price is not None:
         pending_price = number(pending_price, "adjusted entry price")
 
-    units_value = first_value(payload, "lot_size", "lots", "units", "exposure_amount")
-    units = number(units_value, "lot size") if units_value is not None else DEFAULT_UNITS
-    if units > MAX_UNITS_EXCLUSIVE:
-        raise ValueError(f"lot size {units:g} exceeds the 1.1 maximum")
+    units = DEFAULT_UNITS_BY_SYMBOL[symbol]
 
     if pending_price is not None:
         sl_distance = abs(pending_price - sl)
@@ -145,18 +149,22 @@ SL_PATTERN = re.compile(
     rf"\b(?:SL|STOP\s*LOSS)\s*[:=\-]?\s*{PRICE_PATTERN}\b", re.IGNORECASE
 )
 TP_PATTERN = re.compile(
-    rf"\bTP(?:\s*1)?(?!\s*[2-9])\s*[:=\-]?\s*{PRICE_PATTERN}\b", re.IGNORECASE
+    rf"\bTP(?:\s*1\b)?(?!\s*[2-9]\b)\s*[:=\-]?\s*{PRICE_PATTERN}\b", re.IGNORECASE
 )
-TRADE_SYMBOL_WORDS = r"(?:GOLD|XAUUSD|BTCUSD|BITCOIN|DOW\s*30|US\s*30|NAS\s*100|US\s*100)"
+TRADE_SYMBOL_WORDS = r"(?:GOLD|XAUUSD|BTCUSD|BITCOIN|DOW\s*30|DJ\s*30|US\s*30|NASDAQ|NAS\s*100|US\s*100)"
 BUY_NOW_PATTERN = re.compile(rf"\bBUY\s+(?:{TRADE_SYMBOL_WORDS}\s+)?NOW\b", re.IGNORECASE)
 SELL_NOW_PATTERN = re.compile(rf"\bSELL\s+(?:{TRADE_SYMBOL_WORDS}\s+)?NOW\b", re.IGNORECASE)
 BUY_LIMIT_PATTERN = re.compile(r"\bBUY\s+LIMIT\b", re.IGNORECASE)
 SELL_LIMIT_PATTERN = re.compile(r"\bSELL\s+LIMIT\b", re.IGNORECASE)
+IMPLICIT_LIMIT_PATTERN = re.compile(
+    r"\b(BUY|SELL)\s+(?:DOW\s*30|DJ\s*30|US\s*30|NASDAQ|NAS\s*100|US\s*100)\s+(\d{5})\b",
+    re.IGNORECASE,
+)
 INSTRUMENT_PATTERNS = (
     (re.compile(r"\b(?:XAU\s*/?\s*USD|GOLD)\b", re.IGNORECASE), SYMBOL),
     (re.compile(r"\b(?:BTC\s*/?\s*USD|BITCOIN)\b", re.IGNORECASE), BTC_SYMBOL),
-    (re.compile(r"\b(?:DOW\s*30|US\s*30)\b", re.IGNORECASE), US30_SYMBOL),
-    (re.compile(r"\b(?:NAS\s*100|US\s*100)\b", re.IGNORECASE), NAS100_SYMBOL),
+    (re.compile(r"\b(?:DOW\s*30|DJ\s*30|US\s*30)\b", re.IGNORECASE), US30_SYMBOL),
+    (re.compile(r"\b(?:NASDAQ|NAS\s*100|US\s*100)\b", re.IGNORECASE), NAS100_SYMBOL),
 )
 LOT_SIZE_PATTERN = re.compile(
     rf"\b(?:LOT(?:\s*SIZE)?|VOLUME|UNITS?)\s*[:=\-]?\s*{PRICE_PATTERN}\b",
@@ -165,7 +173,13 @@ LOT_SIZE_PATTERN = re.compile(
 
 
 def invalid_trade(reason: str, record: Dict[str, Any]) -> None:
-    log.error("invalid trade — %s (signal %s)", reason, record.get("signal_id", "unknown"))
+    raw_text = record.get("raw_text")
+    log.error(
+        "invalid trade — %s (signal %s)\nRaw message: %s",
+        reason,
+        record.get("signal_id", "unknown"),
+        raw_text if isinstance(raw_text, str) and raw_text else "<not provided>",
+    )
 
 
 def parse_raw_message(record: Dict[str, Any]) -> Dict[str, Any] | None:
@@ -190,30 +204,35 @@ def parse_raw_message(record: Dict[str, Any]) -> Dict[str, Any] | None:
     elif SELL_NOW_PATTERN.search(text):
         side, entry_price = "SELL", None
     else:
+        implicit_limit = IMPLICIT_LIMIT_PATTERN.search(text)
         order_match = BUY_LIMIT_PATTERN.search(text)
         side = "BUY" if order_match else None
         if order_match is None:
             order_match = SELL_LIMIT_PATTERN.search(text)
             if order_match:
                 side = "SELL"
-        if order_match is None:
+        if implicit_limit:
+            side = implicit_limit.group(1).upper()
+            entry_price = implicit_limit.group(2)
+        elif order_match is None:
             if has_trade_direction:
                 invalid_trade("trade type must be buy now, sell now, buy limit, or sell limit", record)
             return None
 
-        # The limit price must follow the BUY LIMIT / SELL LIMIT instruction.
-        entry_match = re.search(
-            rf"(?:@|\bAT\b|\bPRICE\s*[:=\-]?)\s*{PRICE_PATTERN}|\s+{PRICE_PATTERN}",
-            text[order_match.end():],
-            re.IGNORECASE,
-        )
-        if not entry_match:
-            invalid_trade("limit order is missing its entry price", record)
-            return None
-        entry_price = next((group for group in entry_match.groups() if group), None)
-        if entry_price is None:
-            invalid_trade("limit order is missing its entry price", record)
-            return None
+        if not implicit_limit:
+            # The limit price must follow the BUY LIMIT / SELL LIMIT instruction.
+            entry_match = re.search(
+                rf"(?:@|\bAT\b|\bPRICE\s*[:=\-]?)\s*{PRICE_PATTERN}|\s+{PRICE_PATTERN}",
+                text[order_match.end():],
+                re.IGNORECASE,
+            )
+            if not entry_match:
+                invalid_trade("limit order is missing its entry price", record)
+                return None
+            entry_price = next((group for group in entry_match.groups() if group), None)
+            if entry_price is None:
+                invalid_trade("limit order is missing its entry price", record)
+                return None
 
     sl_match = SL_PATTERN.search(text)
     tp_match = TP_PATTERN.search(text)
@@ -230,6 +249,7 @@ def parse_raw_message(record: Dict[str, Any]) -> Dict[str, Any] | None:
 
     payload = {
         "signal_id": record.get("signal_id") or record.get("id"),
+        "source": record.get("chat_id"),
         "symbol": symbol,
         "side": side,
         "sl": sl_match.group(1),
@@ -315,6 +335,7 @@ async def submit(
         "SL: %s\n"
         "TP: %s\n"
         "Current price: %s\n"
+        "Source: %s\n"
         "---------------",
         (
             f"{order['side'].upper()} LIMIT"
@@ -324,6 +345,7 @@ async def submit(
         order["sl"],
         order["tp"],
         order.get("price", "MARKET PRICE"),
+        payload.get("source", payload.get("chat_id", "unknown")),
     )
     log.info("Amana request JSON:\n%s", json.dumps(order, indent=2, ensure_ascii=False))
     result = await client.call_tool("place_order", order)
@@ -389,18 +411,21 @@ async def watch(path: Path, process_existing: bool) -> None:
                     if not all(isinstance(record, dict) for record in records):
                         raise ValueError("JSON must contain an object or an array of objects")
                     for record in records:
-                        if "raw_text" in record:
-                            payload = parse_raw_message(record)
-                            if payload is None:
-                                continue
-                            if "dow_offset" in record:
-                                payload["dow_offset"] = record["dow_offset"]
-                        else:
-                            # Keep compatibility with existing structured signal objects.
-                            payload = record
-                        await submit(client, payload, attempted, state_path)
-                except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
-                    log.error("invalid trade — %s", exc)
+                        try:
+                            if "raw_text" in record:
+                                payload = parse_raw_message(record)
+                                if payload is None:
+                                    continue
+                                if "dow_offset" in record:
+                                    payload["dow_offset"] = record["dow_offset"]
+                            else:
+                                # Keep compatibility with existing structured signal objects.
+                                payload = record
+                            await submit(client, payload, attempted, state_path)
+                        except (ValueError, RuntimeError) as exc:
+                            invalid_trade(str(exc), record)
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    log.error("invalid trade — %s\nRaw message: <not available>", exc)
                 except Exception:
                     # A connection error may occur after Amana accepted the order.
                     # The signal was durably marked attempted before calling MCP.
