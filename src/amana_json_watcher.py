@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
@@ -25,10 +26,31 @@ BTC_SYMBOL = "BTCUSD"
 US30_SYMBOL = "U30USD.m"
 NAS100_SYMBOL = "NASUSD.m"
 DEFAULT_UNITS_BY_SYMBOL = {
-    SYMBOL: 0.5,
+    SYMBOL: 0.02,
     BTC_SYMBOL: 0.01,
     US30_SYMBOL: 0.01,
     NAS100_SYMBOL: 0.01,
+}
+SYMBOL_ALIASES = {
+    "XAUUSD": SYMBOL,
+    "XAUUSD.M": SYMBOL,
+    "GOLD": SYMBOL,
+    "BTCUSD": BTC_SYMBOL,
+    "BITCOIN": BTC_SYMBOL,
+    "DOW30": US30_SYMBOL,
+    "DJ30": US30_SYMBOL,
+    "US30": US30_SYMBOL,
+    "U30USD.M": US30_SYMBOL,
+    "NAS100": NAS100_SYMBOL,
+    "US100": NAS100_SYMBOL,
+    "NASDAQ": NAS100_SYMBOL,
+    "NASUSD.M": NAS100_SYMBOL,
+}
+PIP_SIZE_BY_SYMBOL = {
+    SYMBOL: 0.1,
+    BTC_SYMBOL: 1.0,
+    US30_SYMBOL: 1.0,
+    NAS100_SYMBOL: 1.0,
 }
 MAX_UNITS_EXCLUSIVE = 1.1
 POLL_SECONDS = 0.5
@@ -66,26 +88,16 @@ def price_offset(value: Any) -> float:
     return parsed
 
 
-def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
+def normalized_symbol(payload: Dict[str, Any]) -> str:
     symbol_value = str(payload.get("symbol", "")).strip().upper()
-    symbol_aliases = {
-        "XAUUSD": SYMBOL,
-        "XAUUSD.M": SYMBOL,
-        "GOLD": SYMBOL,
-        "BTCUSD": BTC_SYMBOL,
-        "BITCOIN": BTC_SYMBOL,
-        "DOW30": US30_SYMBOL,
-        "DJ30": US30_SYMBOL,
-        "US30": US30_SYMBOL,
-        "U30USD.M": US30_SYMBOL,
-        "NAS100": NAS100_SYMBOL,
-        "US100": NAS100_SYMBOL,
-        "NASDAQ": NAS100_SYMBOL,
-        "NASUSD.M": NAS100_SYMBOL,
-    }
-    symbol = symbol_aliases.get(symbol_value)
+    symbol = SYMBOL_ALIASES.get(symbol_value)
     if symbol is None:
         raise ValueError("instrument must be XAUUSD/GOLD, BTCUSD/Bitcoin, DOW30/DJ30/US30, or NAS100/NASDAQ/US100")
+    return symbol
+
+
+def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
+    symbol = normalized_symbol(payload)
     dow_offset = price_offset(payload.get("dow_offset", 0)) if symbol == US30_SYMBOL else 0
 
     side = str(payload.get("side", "")).strip().upper()
@@ -104,31 +116,19 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     sl_value = first_value(payload, "sl", "SL_input", "stop_loss")
     tp_value = first_value(payload, "tp", "TP_input", "tp1", "take_profit")
-    if sl_value is None:
-        raise ValueError("SL is required")
-    if tp_value is None:
-        raise ValueError("TP is required")
-    sl = number(sl_value, "SL") - dow_offset
-    tp = number(tp_value, "TP") - dow_offset
+    sl = number(sl_value, "SL") - dow_offset if sl_value is not None else None
+    tp = number(tp_value, "TP") - dow_offset if tp_value is not None else None
     if pending_price is not None:
         pending_price -= dow_offset
     # Validate adjusted values too: a large offset must not produce invalid prices.
-    sl = number(sl, "adjusted SL")
-    tp = number(tp, "adjusted TP")
+    if sl is not None:
+        sl = number(sl, "adjusted SL")
+    if tp is not None:
+        tp = number(tp, "adjusted TP")
     if pending_price is not None:
         pending_price = number(pending_price, "adjusted entry price")
 
     units = DEFAULT_UNITS_BY_SYMBOL[symbol]
-
-    if pending_price is not None:
-        sl_distance = abs(pending_price - sl)
-        tp_distance = abs(pending_price - tp)
-        if not sl_distance < tp_distance:
-            raise ValueError(
-                f"{symbol} trade entry {pending_price:g} rejected, "
-                f"entry-to-SL distance ({sl_distance:g} pip) must be less than "
-                f"entry-to-TP1 distance ({tp_distance:g} pip)"
-            )
 
     order = {
         "symbol": symbol,
@@ -136,12 +136,82 @@ def normalize_order(payload: Dict[str, Any]) -> Dict[str, Any]:
         "type": "unit",
         "exposure_amount": units,
         "exposure_currency": "USD",  # Required by the Amana tool; ignored for unit orders.
-        "sl": sl,
-        "tp": tp,
     }
+    if sl is not None:
+        order["sl"] = sl
+    if tp is not None:
+        order["tp"] = tp
     if pending_price is not None:
         order["price"] = pending_price
     return order
+
+
+def sl_distance_in_pips(payload: Dict[str, Any]) -> float | None:
+    sl_value = first_value(payload, "sl", "SL_input", "stop_loss")
+    if sl_value is None:
+        return None
+    if payload.get("sl_in_pips") is True:
+        return number(sl_value, "SL pip distance")
+    match = re.fullmatch(r"\s*([\d,]+(?:\.\d{1,5})?)\s*pips?\s*", str(sl_value), re.IGNORECASE)
+    return number(match.group(1), "SL pip distance") if match else None
+
+
+async def fetch_current_price(client: Client, symbol: str) -> float:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    try:
+        result = await client.call_tool(
+            "get_candles",
+            {"ticker": symbol, "dt": now, "resolution": 60, "count": 1},
+        )
+    except Exception as exc:
+        raise ValueError(f"could not fetch a recent price for {symbol}: {exc}") from exc
+    data = result_data(result)
+    candles = data.get("data") if isinstance(data, dict) else None
+    if isinstance(candles, list) and candles:
+        last = candles[-1]
+        if isinstance(last, (list, tuple)) and len(last) >= 5:
+            return number(last[4], "fetched current price")
+        if isinstance(last, dict):
+            close = first_value(last, "close", "c", "priceClose")
+            if close is not None:
+                return number(close, "fetched current price")
+    raise ValueError(f"could not fetch a recent price for {symbol}")
+
+
+async def apply_pip_sl(client: Client, payload: Dict[str, Any]) -> Dict[str, Any]:
+    distance = sl_distance_in_pips(payload)
+    if distance is None:
+        return payload
+
+    symbol = normalized_symbol(payload)
+    side = str(payload.get("side", "")).strip().lower()
+    if side not in ("buy", "sell"):
+        raise ValueError("side must be BUY or SELL")
+    entry_price = first_value(payload, "price", "entry_price")
+    if entry_price is not None:
+        reference_price = number(entry_price, "entry price")
+        reference_source = "entry"
+    else:
+        reference_price = await fetch_current_price(client, symbol)
+        reference_source = "fetched current"
+    price_distance = distance * PIP_SIZE_BY_SYMBOL[symbol]
+    sl = reference_price - price_distance if side == "buy" else reference_price + price_distance
+
+    resolved = dict(payload)
+    resolved["sl"] = sl
+    resolved.pop("sl_in_pips", None)
+    if entry_price is None:
+        resolved["_market_reference_price"] = reference_price
+    log.info(
+        "Resolved %g-pip %s SL using %s %s price %g: SL %g",
+        distance,
+        side.upper(),
+        reference_source,
+        symbol,
+        reference_price,
+        sl,
+    )
+    return resolved
 
 
 PRICE_PATTERN = r"(\d{1,8}(?:[.,]\d{1,5})?)"
@@ -154,6 +224,11 @@ TP_PATTERN = re.compile(
 TRADE_SYMBOL_WORDS = r"(?:GOLD|XAUUSD|BTCUSD|BITCOIN|DOW\s*30|DJ\s*30|US\s*30|NASDAQ|NAS\s*100|US\s*100)"
 BUY_NOW_PATTERN = re.compile(rf"\bBUY\s+(?:{TRADE_SYMBOL_WORDS}\s+)?NOW\b", re.IGNORECASE)
 SELL_NOW_PATTERN = re.compile(rf"\bSELL\s+(?:{TRADE_SYMBOL_WORDS}\s+)?NOW\b", re.IGNORECASE)
+GOLD_ORDER_PATTERN = re.compile(r"\b(BUY|SELL)\s+(?:GOLD|XAUUSD(?:\.M)?)\b", re.IGNORECASE)
+ENTRY_AFTER_GOLD_PATTERN = re.compile(
+    rf"^\s*(?:(?:@\s*)|(?:\bAT\b\s*)|(?:\bPRICE\s*[:=\-]?\s*))?{PRICE_PATTERN}\b",
+    re.IGNORECASE,
+)
 BUY_LIMIT_PATTERN = re.compile(r"\bBUY\s+LIMIT\b", re.IGNORECASE)
 SELL_LIMIT_PATTERN = re.compile(r"\bSELL\s+LIMIT\b", re.IGNORECASE)
 IMPLICIT_LIMIT_PATTERN = re.compile(
@@ -203,6 +278,20 @@ def parse_raw_message(record: Dict[str, Any]) -> Dict[str, Any] | None:
         side, entry_price = "BUY", None
     elif SELL_NOW_PATTERN.search(text):
         side, entry_price = "SELL", None
+    elif GOLD_ORDER_PATTERN.search(text):
+        gold_match = GOLD_ORDER_PATTERN.search(text)
+        side = gold_match.group(1).upper()
+        suffix = text[gold_match.end():]
+        limit_match = re.match(r"\s+LIMIT\b", suffix, re.IGNORECASE)
+        if limit_match:
+            entry_match = ENTRY_AFTER_GOLD_PATTERN.match(suffix[limit_match.end():])
+            if not entry_match:
+                invalid_trade("limit order is missing its entry price", record)
+                return None
+            entry_price = entry_match.group(1)
+        else:
+            entry_match = ENTRY_AFTER_GOLD_PATTERN.match(suffix)
+            entry_price = entry_match.group(1) if entry_match else None
     else:
         implicit_limit = IMPLICIT_LIMIT_PATTERN.search(text)
         order_match = BUY_LIMIT_PATTERN.search(text)
@@ -236,14 +325,6 @@ def parse_raw_message(record: Dict[str, Any]) -> Dict[str, Any] | None:
 
     sl_match = SL_PATTERN.search(text)
     tp_match = TP_PATTERN.search(text)
-    if not sl_match or not tp_match:
-        if not sl_match and not tp_match:
-            invalid_trade("both SL and TP must be set", record)
-        elif not sl_match:
-            invalid_trade("SL must be set", record)
-        else:
-            invalid_trade("TP/TP1 must be set", record)
-        return None
 
     lot_match = LOT_SIZE_PATTERN.search(text)
 
@@ -252,9 +333,13 @@ def parse_raw_message(record: Dict[str, Any]) -> Dict[str, Any] | None:
         "source": record.get("chat_id"),
         "symbol": symbol,
         "side": side,
-        "sl": sl_match.group(1),
-        "tp": tp_match.group(1),
     }
+    if sl_match:
+        payload["sl"] = sl_match.group(1)
+    if tp_match:
+        payload["tp"] = tp_match.group(1)
+    if sl_match and re.match(r"\s*pips?\b", text[sl_match.end():], re.IGNORECASE):
+        payload["sl_in_pips"] = True
     if lot_match:
         payload["lot_size"] = lot_match.group(1)
     if entry_price is not None:
@@ -323,6 +408,7 @@ async def submit(
         log.info("Ignoring already attempted signal %s", key[:12])
         return
 
+    payload = await apply_pip_sl(client, payload)
     order = normalize_order(payload)
     # Persist before the call: if the connection drops after submission, a restart
     # must not blindly duplicate a possibly accepted live order.
@@ -342,9 +428,9 @@ async def submit(
             if "price" in order
             else f"{order['side'].upper()} NOW"
         ),
-        order["sl"],
-        order["tp"],
-        order.get("price", "MARKET PRICE"),
+        order.get("sl", "NOT SET"),
+        order.get("tp", "NOT SET"),
+        order.get("price", payload.get("_market_reference_price", "MARKET PRICE")),
         payload.get("source", payload.get("chat_id", "unknown")),
     )
     log.info("Amana request JSON:\n%s", json.dumps(order, indent=2, ensure_ascii=False))
